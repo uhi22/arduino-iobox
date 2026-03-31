@@ -1,24 +1,29 @@
 /*
- * analog_json.ino
+ * arduino-iobox.ino
  *
- * - Receives PWM commands over Serial:      PWM0 = 128
- *   Channel numbers 1–6, raw PWM value 0–255.
+ * Serial command interface (115200 baud, newline-terminated ASCII, JSON replies).
  *
- * - Sends an analog JSON reading on demand: READn  (n = number of readings)
- *   Each reading is sent as one JSON line:  {"A0":1.234,"A1":0.056,...}
- *   Omitting n (plain "READ") sends one reading.
+ * ── Analog inputs ────────────────────────────────────────────────────────────
+ *   READ          — send one analog JSON line
+ *   READn         — send n analog JSON lines (1–100)
+ *   Response:  {"A0":1.234,"A1":0.056,...,"A5":4.999}
  *
- * - Also accepts "READ" with no argument for a single reading (backwards
- *   compatible with any host that just sends "READ\n").
+ * ── PWM outputs ──────────────────────────────────────────────────────────────
+ *   PWMx = value  — set PWM channel x (0–5) to raw duty cycle (0–255)
+ *   Response:  {"PWM0":128}
+ *   Pin mapping:  PWM0=D9  PWM1=D10  PWM2=D11  PWM3=D3  PWM4=D5  PWM5=D6
  *
- * Why on-demand?
- *   Continuous 10 Hz transmission causes the RX buffer to fill between
- *   command bytes, corrupting incoming PWM commands. On-demand sampling
- *   eliminates this race entirely.
+ * ── Digital outputs ──────────────────────────────────────────────────────────
+ *   DOUTx = value — set digital output x (0–1) to 0 or 1
+ *   Response:  {"DOUT0":1}
+ *   Pin mapping:  DOUT0=D13  DOUT1=D12
  *
- * PWM pins (UNO/Nano/Pro Mini): 3, 5, 6, 9, 10, 11  — all support analogWrite()
+ * ── Digital inputs ───────────────────────────────────────────────────────────
+ *   DINx          — read digital input x (0–1)
+ *   Response:  {"DIN0":1}
+ *   Pin mapping:  DIN0=D2  DIN1=D4
  *
- * Voltage conversion:
+ * ── Voltage conversion ───────────────────────────────────────────────────────
  *   VREF      : reference voltage (default 5.0 V, use 3.3 for 3.3 V boards)
  *   ADC_STEPS : 1024 for 10-bit ADC
  */
@@ -27,13 +32,16 @@
 #define VREF       5.0f
 #define ADC_STEPS  1024.0f
 
-const uint8_t PWM_PINS[6] = {9, 10, 11, 3, 5, 6};  // PWM0 … PWM5
+const uint8_t PWM_PINS[6] = {9, 10, 11, 3, 5, 6};   // PWM0 … PWM5
+const uint8_t DOUT_PINS[2] = {13, 12};                // DOUT0=D13, DOUT1=D12
+const uint8_t DIN_PINS[2]  = {2, 4};                  // DIN0=D2,   DIN1=D4
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 inline float toVoltage(int raw) {
   return raw * (VREF / ADC_STEPS);
 }
 
+// ── Analog JSON response ──────────────────────────────────────────────────────
 void sendAnalogJSON() {
   Serial.print("{");
   Serial.print("\"A0\":"); Serial.print(toVoltage(analogRead(A0)), 3); Serial.print(",");
@@ -47,9 +55,11 @@ void sendAnalogJSON() {
 
 // ── Serial command parser ─────────────────────────────────────────────────────
 // Accepted commands (case-insensitive, spaces around '=' optional):
-//   PWM1 = 128    — set PWM channel 1–6 to value 0–255
 //   READ          — send one analog JSON line
 //   READ5         — send 5 analog JSON lines
+//   PWM0 = 128    — set PWM channel 0–5 to value 0–255
+//   DOUT0 = 1     — set digital output 0–1 to 0 or 1
+//   DIN0          — read digital input 0–1
 void parseCommand(const String& line) {
   String s = line;
   s.trim();
@@ -68,6 +78,48 @@ void parseCommand(const String& line) {
     return;
   }
 
+  // ── DIN command ───────────────────────────────────────────────────────────
+  if (s.startsWith("DIN")) {
+    int channel = s.charAt(3) - '0';
+    if (channel < 0 || channel > 1) {
+      Serial.println("{\"error\":\"invalid DIN channel (use 0-1)\"}");
+      return;
+    }
+    int val = digitalRead(DIN_PINS[channel]);
+    Serial.print("{\"DIN");
+    Serial.print(channel);
+    Serial.print("\":");
+    Serial.print(val);
+    Serial.println("}");
+    return;
+  }
+
+  // ── DOUT command ──────────────────────────────────────────────────────────
+  if (s.startsWith("DOUT")) {
+    int channel = s.charAt(4) - '0';
+    if (channel < 0 || channel > 1) {
+      Serial.println("{\"error\":\"invalid DOUT channel (use 0-1)\"}");
+      return;
+    }
+    int eqPos = s.indexOf('=');
+    if (eqPos < 0) {
+      Serial.println("{\"error\":\"missing '=' in command\"}");
+      return;
+    }
+    int value = s.substring(eqPos + 1).toInt();
+    if (value < 0 || value > 1) {
+      Serial.println("{\"error\":\"DOUT value out of range (0-1)\"}");
+      return;
+    }
+    digitalWrite(DOUT_PINS[channel], value);
+    Serial.print("{\"DOUT");
+    Serial.print(channel);
+    Serial.print("\":");
+    Serial.print(value);
+    Serial.println("}");
+    return;
+  }
+
   // ── PWM command ───────────────────────────────────────────────────────────
   if (!s.startsWith("PWM")) {
     Serial.println("{\"error\":\"unknown command\"}");
@@ -75,7 +127,7 @@ void parseCommand(const String& line) {
   }
 
   int channel = s.charAt(3) - '0';
-  if (channel > 5) {
+  if (channel < 0 || channel > 5) {
     Serial.println("{\"error\":\"invalid PWM channel (use 0-5)\"}");
     return;
   }
@@ -105,9 +157,22 @@ void parseCommand(const String& line) {
 // ── Setup ─────────────────────────────────────────────────────────────────────
 void setup() {
   Serial.begin(115200);
+
+  // PWM outputs — initialise to 0 V
   for (uint8_t i = 0; i < 6; i++) {
     pinMode(PWM_PINS[i], OUTPUT);
     analogWrite(PWM_PINS[i], 0);
+  }
+
+  // Digital outputs — initialise LOW
+  for (uint8_t i = 0; i < 2; i++) {
+    pinMode(DOUT_PINS[i], OUTPUT);
+    digitalWrite(DOUT_PINS[i], LOW);
+  }
+
+  // Digital inputs — internal pull-up enabled
+  for (uint8_t i = 0; i < 2; i++) {
+    pinMode(DIN_PINS[i], INPUT_PULLUP);
   }
 }
 
